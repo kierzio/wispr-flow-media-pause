@@ -7,7 +7,9 @@
 // pauses instead of muting, so it works on any output device.
 //
 // Trigger: tails Wispr's own log for the two markers it emits around a
-// dictation, rather than guessing from keystrokes. Media control: AppleScript
+// dictation, rather than guessing from keystrokes — or, with `--trigger mic`,
+// watches for Wispr capturing audio input (for Wispr builds that no longer
+// write that log). Media control: AppleScript
 // sent to specific players (Spotify, Music) via an /usr/bin/osascript
 // subprocess, sending explicit pause/play (never a toggle — a toggle would
 // start music that wasn't playing).
@@ -28,6 +30,12 @@ import CoreAudio
 // MARK: - CLI flags
 
 var logPath = NSHomeDirectory() + "/Library/Logs/Wispr Flow/main.log"
+// "log" (default): tail Wispr's main.log for its start/stop markers.
+// "mic": watch for Wispr Flow itself capturing audio input. Needed on newer
+// Wispr builds (seen on 1.6.1948), whose release builds disable file logging
+// and delete main.log, so the log trigger never fires.
+var triggerMode = "log"
+var badTrigger: String? = nil
 var resumeDelayMs = 700
 var failsafeMin = 15
 var probeMode = false
@@ -41,6 +49,11 @@ do {
     while let a = it.next() {
         switch a {
         case "--log": if let v = it.next() { logPath = v }
+        case "--trigger":
+            // Never exit on a bad value: launchd would restart us forever.
+            if let v = it.next() {
+                if v == "mic" || v == "log" { triggerMode = v } else { badTrigger = v }
+            }
         case "--resume-delay-ms": if let v = it.next(), let n = Int(v) { resumeDelayMs = n }
         case "--failsafe-min": if let v = it.next(), let n = Int(v) { failsafeMin = n }
         case "--probe": probeMode = true
@@ -93,6 +106,55 @@ func defaultOutputDeviceName() -> String? {
         AudioObjectGetPropertyData(dev, &nameAddr, 0, nil, &nameSize, $0)
     }
     return st == noErr ? (cf as String?) : nil
+}
+
+// MARK: - mic capture detection (macOS 14+ CoreAudio process objects)
+
+// Bundle IDs of processes CoreAudio currently reports as capturing audio
+// input. Public API; reads state only, never audio. This is per process, not
+// per device, so music playing through a combined in+out USB interface does
+// not count, and neither do other apps using the mic.
+func processesCapturingInput() -> [String] {
+    let sys = AudioObjectID(kAudioObjectSystemObject)
+    var listAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(sys, &listAddr, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sys, &listAddr, 0, nil, &size, &ids) == noErr else { return [] }
+
+    var result: [String] = []
+    // The list can shrink between the two calls; only read what was returned.
+    for obj in ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size) {
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var running: UInt32 = 0
+        var runSize = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(obj, &runAddr, 0, nil, &runSize, &running) == noErr, running != 0 else { continue }
+        var idAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var cf: CFString? = nil
+        var idSize = UInt32(MemoryLayout<CFString?>.size)
+        let st = withUnsafeMutablePointer(to: &cf) {
+            AudioObjectGetPropertyData(obj, &idAddr, 0, nil, &idSize, $0)
+        }
+        if st == noErr, let id = cf as String? { result.append(id) }
+    }
+    return result
+}
+
+// Prefix, because Wispr records from a helper process
+// (com.electron.wispr-flow.helper), not the main app.
+let wisprBundlePrefix = "com.electron.wispr-flow"
+
+func wisprCapturing() -> String? {
+    processesCapturingInput().first { $0.hasPrefix(wisprBundlePrefix) }
 }
 
 // MARK: - AppleScript media control
@@ -214,7 +276,9 @@ var gen = 0
 
 func armFailsafe() {
     failsafe?.cancel()
-    guard failsafeMin > 0 else { failsafe = nil; return }
+    // Polling the mic can't miss a stop, and a long dictation must not
+    // resume music midway, so the failsafe is for the log trigger only.
+    guard failsafeMin > 0, triggerMode == "log" else { failsafe = nil; return }
     let item = DispatchWorkItem {
         if !pausedApps.isEmpty {
             let apps = pausedApps
@@ -330,7 +394,40 @@ if probeMode {
     } else {
         print("default output: (unknown)")
     }
+    let capturing = processesCapturingInput()
+    print("capturing input: \(capturing.isEmpty ? "(none)" : capturing.joined(separator: ", "))")
+    print("Wispr Flow capturing: \(wisprCapturing() != nil ? "yes" : "no")")
     exit(0)
+}
+
+if let v = badTrigger {
+    log("WARNING: unknown --trigger '\(v)' (expected mic or log), using \(triggerMode)")
+}
+
+// MARK: - mic trigger
+
+let micPollMs = 150
+
+if triggerMode == "mic" {
+    var wasCapturing = false
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "wispr-media-pause.mic"))
+    timer.schedule(deadline: .now(), repeating: .milliseconds(micPollMs), leeway: .milliseconds(20))
+    timer.setEventHandler {
+        let bundleID = wisprCapturing()
+        guard (bundleID != nil) != wasCapturing else { return }
+        wasCapturing = bundleID != nil
+        if let bundleID {
+            log("mic on: \(bundleID)")
+            handleStartMarker()
+        } else {
+            log("mic off")
+            handleStopMarker()
+        }
+    }
+    timer.resume()
+    log("wispr-media-pause started — trigger=mic, poll=\(micPollMs)ms, resume-delay=\(resumeDelayMs)ms")
+    // Never returns, so the log tailing below only runs for --trigger log.
+    withExtendedLifetime(timer) { dispatchMain() }
 }
 
 // MARK: - log tailing
