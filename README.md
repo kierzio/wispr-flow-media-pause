@@ -34,6 +34,12 @@ than muting anyway, since you don't lose a chunk of the track.
   actually did, rather than guessing from hotkeys:
   - start: `Acquired recording mutex for startRecording`
   - stop: `audioRecorder: Stopping audio capture`
+- Newer Wispr Flow builds (seen on 1.6.1948) no longer write that log at
+  all. For those, `--trigger mic` instead checks every 150 ms whether **Wispr
+  Flow itself** is capturing audio input (CoreAudio's per-process state,
+  matched on bundle ID `com.electron.wispr-flow*`). It only reads whether the
+  mic is in use, never any audio. Calls, Siri and other apps using the mic
+  don't trigger it.
 - On start: checks Spotify and Apple Music via AppleScript (each check
   guarded with `if application "X" is running`, so it can never launch a
   player), pauses whichever are playing, and remembers exactly which.
@@ -42,9 +48,9 @@ than muting anyway, since you don't lose a chunk of the track.
   playing at start, it does nothing at stop: it will never start music you
   had stopped.
 - Rapid stop/start (re-dictating immediately) keeps music paused with no
-  blip. A generation counter discards stale in-flight queries, and a
-  15-minute failsafe force-resumes if a stop is ever missed, so audio can't
-  stay paused forever.
+  blip. A generation counter discards stale in-flight queries, and (log
+  trigger only) a 15-minute failsafe force-resumes if a stop is ever missed,
+  so audio can't stay paused forever.
 - Survives Wispr's log rotation (`tail -F`).
 - On headphones (AirPods, etc.) music can't bleed into the dictation mic, so
   pausing is pointless — `--skip-output` skips it when the **current default
@@ -67,6 +73,14 @@ cd wispr-flow-media-pause
 
 That compiles the daemon to `~/.local/bin/wispr-media-pause`, installs a
 LaunchAgent to `~/Library/LaunchAgents/`, and starts it. No sudo.
+
+**Newer Wispr Flow?** Dictate once, then run
+`ls ~/Library/Logs/"Wispr Flow"/main.log`. If there is no such file, install
+with the mic trigger instead (macOS 14.2+):
+
+```bash
+./install.sh --trigger mic
+```
 
 **First run:** the first time it actually pauses a player, macOS shows a
 one-time Automation permission prompt ("wispr-media-pause wants to control
@@ -96,19 +110,24 @@ Play some music, dictate with Wispr, and watch the log:
 
 | Flag | Default | Purpose |
 |---|---|---|
+| `--trigger <log\|mic>` | `log` | what signals a dictation: Wispr's log, or Wispr Flow capturing the mic (for Wispr builds that no longer write the log) |
 | `--log <path>` | `~/Library/Logs/Wispr Flow/main.log` | log file to tail (point at a scratch file to test) |
 | `--resume-delay-ms <n>` | `700` | delay before resuming after a stop |
-| `--failsafe-min <n>` | `15` | force-resume after this long if still paused; `0` disables |
-| `--probe` | — | print each player's running/playing state and exit |
+| `--failsafe-min <n>` | `15` | force-resume after this long if still paused; `0` disables. Log trigger only |
+| `--probe` | — | print each player's state, the default output, and which apps are capturing the mic, then exit |
 | `--skip-output <list>` | — | skip pausing when the default output device name matches any comma-separated substring, e.g. `"AirPods"` — for headphones, where music can't bleed into the mic |
 
 ## Limitations & risks (honest ones)
 
-- **Depends on two exact strings in Wispr Flow's log** (verified against
+- **The log trigger depends on two exact strings in Wispr Flow's log** (verified against
   Wispr Flow 1.6.531). If a Wispr update rewords them, this breaks
   *silently* — music just plays through dictation again. To check: dictate
   once, then grep Wispr's `main.log` for the two marker strings above; if
-  they're gone, update the constants at the top of `main.swift`.
+  they're gone, update the constants in `main.swift`; if the file itself is
+  gone, use `--trigger mic`.
+- **The mic trigger depends on Wispr Flow's bundle ID** starting with
+  `com.electron.wispr-flow`. To check: run `--probe` while dictating; it
+  lists the bundle ID of every app capturing the mic.
 - **Spotify and Apple Music only.** Browser audio (YouTube etc.) is out of
   reach — AppleScript only controls named apps.
 - **Why not the system now-playing layer (MediaRemote)?** It would be
@@ -117,7 +136,8 @@ Play some music, dictate with Wispr, and watch the log:
   are accepted but silently dropped. Verified live before switching to
   AppleScript. (Beware when testing that path yourself: with nothing
   playing, a dropped command is indistinguishable from a working one.)
-- Tested on macOS 26.5.2 with Wispr Flow 1.6.531.
+- Log trigger tested on macOS 26.5.2 with Wispr Flow 1.6.531; mic trigger
+  tested with Wispr Flow 1.6.1948.
 
 ## Uninstall
 
