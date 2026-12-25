@@ -12,6 +12,9 @@ LABEL="io.kierz.wispr-media-pause"
 echo "Compiling..."
 mkdir -p "$(dirname "$BIN")"
 swiftc -O "$DIR/main.swift" -o "$BIN"
+# Helper for --now-playing. arm64e because it is loaded into /usr/bin/perl.
+clang -dynamiclib -fobjc-arc -O2 -arch arm64 -arch arm64e -arch x86_64 \
+    -framework Foundation "$DIR/nowplaying.m" -o "$BIN-nowplaying.dylib"
 
 echo "Installing plist..."
 mkdir -p "$HOME/Library/LaunchAgents"
@@ -35,6 +38,12 @@ fi
 
 echo "Loading LaunchAgent..."
 launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+# bootout returns before the old instance is fully gone; bootstrapping too
+# early fails with "5: Input/output error".
+for _ in {1..50}; do
+    launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1 || break
+    sleep 0.1
+done
 launchctl bootstrap "gui/$UID" "$PLIST_DST"
 
 sleep 1
